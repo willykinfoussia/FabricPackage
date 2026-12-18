@@ -140,6 +140,8 @@ _DATE_ONLY_PATTERN = (
 _DATE_CANDIDATE_PATTERN = r"^\d{1,4}[-/\.]\d{1,2}[-/\.]\d{1,4}"
 _INT_TEXT_PATTERN = r"^[+-]?\d+$"
 _FLOAT_TEXT_PATTERN = r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$"
+_INT_TEXT_RE = re.compile(_INT_TEXT_PATTERN)
+_FLOAT_TEXT_RE = re.compile(_FLOAT_TEXT_PATTERN)
 _PARSED_DATE_SAMPLE_LIMIT = 5
 _TIME_PARSER_POLICY_KEY = "spark.sql.legacy.timeParserPolicy"
 _DATE_FORMATS: tuple[tuple[str, str], ...] = (
@@ -372,117 +374,134 @@ def detect_and_cast_columns(
     def _ts_fail_key(col_name: str, idx: int) -> str:
         return f"{col_name}__ts_fail_{idx}"
 
-    phase1_exprs = []
-    for col_name in string_columns:
-        col_expr = F.col(col_name)
-        trimmed = F.trim(col_expr)
-        value_expr = (
-            F.when(trimmed == "", F.lit(None)).otherwise(trimmed)
-            if normalize_strings
-            else trimmed
-        )
+    def _int_fail_key(col_name: str) -> str:
+        return f"{col_name}__int_fail"
 
-        phase1_exprs.append(
-            F.sum(F.when(value_expr.isNotNull(), 1).otherwise(0)).alias(f"{col_name}__nn")
-        )
-        phase1_exprs.append(
-            F.sum(
-                F.when(
-                    value_expr.isNotNull() & ~value_expr.rlike(_INT_TEXT_PATTERN),
-                    1,
-                ).otherwise(0)
-            ).alias(f"{col_name}__int_fail")
-        )
-        phase1_exprs.append(
-            F.sum(
-                F.when(
-                    value_expr.isNotNull() & ~value_expr.rlike(_FLOAT_TEXT_PATTERN),
-                    1,
-                ).otherwise(0)
-            ).alias(f"{col_name}__float_fail")
-        )
-        phase1_exprs.append(
-            F.first(value_expr, ignorenulls=True).alias(f"{col_name}__sample")
-        )
+    def _float_fail_key(col_name: str) -> str:
+        return f"{col_name}__float_fail"
 
-    phase1_stats = df.agg(*phase1_exprs).collect()[0].asDict()
+    # Project trimmed / blank-to-null strings once so phase 1 and phase 2 reuse
+    # a single normalized representation per column.
+    norm_df = df.select(
+        *[
+            _normalized_string_expr(
+                F.col(f"`{col_name}`"), normalize_strings=normalize_strings
+            ).alias(col_name)
+            for col_name in string_columns
+        ]
+    )
 
+    # Phase 1: lightweight sample collection only (1 aggregation per string column,
+    # zero regexes). ``first(..., ignorenulls=True)`` is None iff the column is all-null.
+    phase1_exprs = [
+        F.first(F.col(f"`{col_name}`"), ignorenulls=True).alias(f"{col_name}__sample")
+        for col_name in string_columns
+    ]
+    phase1_stats = norm_df.agg(*phase1_exprs).collect()[0].asDict()
+
+    has_non_null: dict[str, bool] = {}
     date_candidates: dict[str, list[int]] = {}
     ts_candidates: dict[str, list[int]] = {}
+    int_candidates: dict[str, bool] = {}
+    float_candidates: dict[str, bool] = {}
+
     for col_name in string_columns:
         sample = phase1_stats.get(f"{col_name}__sample")
-        if sample is not None and not isinstance(sample, str):
-            sample = str(sample)
-        date_candidates[col_name] = _candidate_date_format_indices(sample)
-        ts_candidates[col_name] = _candidate_timestamp_format_indices(sample)
-
-    phase2_exprs = []
-    for col_name in string_columns:
-        if not date_candidates[col_name] and not ts_candidates[col_name]:
+        if sample is None:
+            has_non_null[col_name] = False
+            date_candidates[col_name] = []
+            ts_candidates[col_name] = []
+            int_candidates[col_name] = False
+            float_candidates[col_name] = False
             continue
 
-        col_expr = F.col(col_name)
-        trimmed = F.trim(col_expr)
-        value_expr = (
-            F.when(trimmed == "", F.lit(None)).otherwise(trimmed)
-            if normalize_strings
-            else trimmed
-        )
-        safe_trimmed = F.when(
-            value_expr.rlike(_DATE_CANDIDATE_PATTERN), value_expr
-        ).otherwise(F.lit(None))
+        has_non_null[col_name] = True
+        sample_str = sample if isinstance(sample, str) else str(sample)
+        date_candidates[col_name] = _candidate_date_format_indices(sample_str)
+        ts_candidates[col_name] = _candidate_timestamp_format_indices(sample_str)
+        int_candidates[col_name] = bool(_INT_TEXT_RE.match(sample_str))
+        float_candidates[col_name] = bool(_FLOAT_TEXT_RE.match(sample_str))
 
-        for idx in date_candidates[col_name]:
-            parsed_date = _get_parsed_date_expr(safe_trimmed, _DATE_FORMATS[idx])
+    # Phase 2: validate only candidate types/formats proved plausible by the sample.
+    phase2_exprs = []
+    for col_name in string_columns:
+        if not has_non_null[col_name]:
+            continue
+        need_date = bool(date_candidates[col_name])
+        need_ts = bool(ts_candidates[col_name])
+        need_int = int_candidates[col_name]
+        need_float = float_candidates[col_name]
+        if not (need_date or need_ts or need_int or need_float):
+            continue
+
+        value_expr = F.col(f"`{col_name}`")
+        if need_date or need_ts:
+            safe_trimmed = F.when(
+                value_expr.rlike(_DATE_CANDIDATE_PATTERN), value_expr
+            ).otherwise(F.lit(None))
+            for idx in date_candidates[col_name]:
+                parsed_date = _get_parsed_date_expr(safe_trimmed, _DATE_FORMATS[idx])
+                phase2_exprs.append(
+                    F.sum(
+                        F.when(value_expr.isNotNull() & parsed_date.isNull(), 1).otherwise(0)
+                    ).alias(_date_fail_key(col_name, idx))
+                )
+            for idx in ts_candidates[col_name]:
+                parsed_ts = _get_parsed_ts_expr(safe_trimmed, _TIMESTAMP_FORMATS[idx])
+                phase2_exprs.append(
+                    F.sum(
+                        F.when(value_expr.isNotNull() & parsed_ts.isNull(), 1).otherwise(0)
+                    ).alias(_ts_fail_key(col_name, idx))
+                )
+        if need_int:
             phase2_exprs.append(
                 F.sum(
-                    F.when(value_expr.isNotNull() & parsed_date.isNull(), 1).otherwise(0)
-                ).alias(_date_fail_key(col_name, idx))
+                    F.when(
+                        value_expr.isNotNull() & ~value_expr.rlike(_INT_TEXT_PATTERN),
+                        1,
+                    ).otherwise(0)
+                ).alias(_int_fail_key(col_name))
             )
-        for idx in ts_candidates[col_name]:
-            parsed_ts = _get_parsed_ts_expr(safe_trimmed, _TIMESTAMP_FORMATS[idx])
+        if need_float:
             phase2_exprs.append(
                 F.sum(
-                    F.when(value_expr.isNotNull() & parsed_ts.isNull(), 1).otherwise(0)
-                ).alias(_ts_fail_key(col_name, idx))
+                    F.when(
+                        value_expr.isNotNull() & ~value_expr.rlike(_FLOAT_TEXT_PATTERN),
+                        1,
+                    ).otherwise(0)
+                ).alias(_float_fail_key(col_name))
             )
 
     phase2_stats = (
-        df.agg(*phase2_exprs).collect()[0].asDict() if phase2_exprs else {}
+        norm_df.agg(*phase2_exprs).collect()[0].asDict() if phase2_exprs else {}
     )
 
+    string_col_set = set(string_columns)
     select_exprs = []
     for col_name in df.columns:
-        if col_name not in string_columns:
-            select_exprs.append(F.col(col_name))
+        col_expr = F.col(f"`{col_name}`")
+        if col_name not in string_col_set:
+            select_exprs.append(col_expr)
             continue
 
-        nn = phase1_stats.get(f"{col_name}__nn", 0)
-        if nn == 0:
+        if not has_non_null[col_name]:
             if normalize_strings:
                 select_exprs.append(
-                    _normalized_string_expr(F.col(col_name), normalize_strings=True).alias(
+                    _normalized_string_expr(col_expr, normalize_strings=True).alias(
                         col_name
                     )
                 )
             else:
-                select_exprs.append(F.col(col_name))
+                select_exprs.append(col_expr)
             continue
 
-        int_fail = phase1_stats.get(f"{col_name}__int_fail", 0)
-        float_fail = phase1_stats.get(f"{col_name}__float_fail", 0)
-
-        col_expr = F.col(col_name)
         value_expr = _normalized_string_expr(col_expr, normalize_strings=normalize_strings)
-        safe_trimmed = F.when(
-            value_expr.rlike(_DATE_CANDIDATE_PATTERN), value_expr
-        ).otherwise(F.lit(None))
 
         date_parser = next(
             (
                 _DATE_FORMATS[idx]
                 for idx in date_candidates[col_name]
-                if phase2_stats.get(_date_fail_key(col_name, idx), nn) == 0
+                if phase2_stats.get(_date_fail_key(col_name, idx), 1) == 0
             ),
             None,
         )
@@ -490,28 +509,40 @@ def detect_and_cast_columns(
             (
                 _TIMESTAMP_FORMATS[idx]
                 for idx in ts_candidates[col_name]
-                if phase2_stats.get(_ts_fail_key(col_name, idx), nn) == 0
+                if phase2_stats.get(_ts_fail_key(col_name, idx), 1) == 0
             ),
             None,
         )
+        is_int = int_candidates[col_name] and (
+            phase2_stats.get(_int_fail_key(col_name), 1) == 0
+        )
+        is_float = float_candidates[col_name] and (
+            phase2_stats.get(_float_fail_key(col_name), 1) == 0
+        )
 
         if date_parser is not None:
+            safe_trimmed = F.when(
+                value_expr.rlike(_DATE_CANDIDATE_PATTERN), value_expr
+            ).otherwise(F.lit(None))
             parsed_date = _get_parsed_date_expr(safe_trimmed, date_parser)
             select_exprs.append(
                 F.when(value_expr.isNull(), None).otherwise(parsed_date).alias(col_name)
             )
         elif ts_parser is not None:
+            safe_trimmed = F.when(
+                value_expr.rlike(_DATE_CANDIDATE_PATTERN), value_expr
+            ).otherwise(F.lit(None))
             parsed_ts = _get_parsed_ts_expr(safe_trimmed, ts_parser)
             select_exprs.append(
                 F.when(value_expr.isNull(), None).otherwise(parsed_ts).alias(col_name)
             )
-        elif int_fail == 0:
+        elif is_int:
             select_exprs.append(
                 F.when(value_expr.isNull(), None)
                 .otherwise(value_expr.cast(IntegerType()))
                 .alias(col_name)
             )
-        elif float_fail == 0:
+        elif is_float:
             select_exprs.append(
                 F.when(value_expr.isNull(), None)
                 .otherwise(value_expr.cast(DoubleType()))
@@ -594,13 +625,15 @@ def add_silver_metadata(
         )
     current_date_expr = F.current_date()
 
-    metadata_df = (
-        df.withColumn(ingestion_timestamp_col, F.current_timestamp())
-        .withColumn(source_layer_col, F.lit(source_layer))
-        .withColumn(source_path_col, F.lit(resolved_source_path))
-        .withColumn(year_col, F.year(current_date_expr))
-        .withColumn(month_col, F.month(current_date_expr))
-        .withColumn(day_col, F.dayofmonth(current_date_expr))
+    metadata_df = df.withColumns(
+        {
+            ingestion_timestamp_col: F.current_timestamp(),
+            source_layer_col: F.lit(source_layer),
+            source_path_col: F.lit(resolved_source_path),
+            year_col: F.year(current_date_expr),
+            month_col: F.month(current_date_expr),
+            day_col: F.dayofmonth(current_date_expr),
+        }
     )
     return metadata_df
 

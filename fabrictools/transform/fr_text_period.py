@@ -30,6 +30,18 @@ _ACCENT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("ç", "c"),
     ("ÿ", "y"),
 )
+_ACCENT_FROM: str = "".join(a for a, _ in _ACCENT_REPLACEMENTS)
+_ACCENT_TO: str = "".join(b for _, b in _ACCENT_REPLACEMENTS)
+
+# Deduplicated ASCII month tokens sorted longest-first for a single regex match.
+_ASCII_MONTH_TOKENS: tuple[tuple[str, int], ...] = tuple(
+    (tok, num) for tok, num in MONTH_TOKENS_BY_LENGTH if tok.isascii()
+)
+_MONTH_EXTRACT_PATTERN: str = (
+    r"(?:^|[^a-z])("
+    + "|".join(re.escape(tok) for tok, _ in _ASCII_MONTH_TOKENS)
+    + r")(?:[^a-z]|$)"
+)
 
 
 def _as_column(expr: Union[Column, str]) -> Column:
@@ -37,18 +49,30 @@ def _as_column(expr: Union[Column, str]) -> Column:
 
 
 def _normalize_fr_text_column(expr: Union[Column, str]) -> Column:
-    """Lowercase string with accents removed; spaces preserved."""
+    """Lowercase string with accents removed; spaces preserved (single translate op)."""
     c = _as_column(expr)
     as_str = F.lower(F.coalesce(c.cast("string"), F.lit("")))
-    out = as_str
-    for accented, plain in _ACCENT_REPLACEMENTS:
-        out = F.regexp_replace(out, accented, plain)
-    return out
+    return F.translate(as_str, _ACCENT_FROM, _ACCENT_TO)
 
 
 def _month_token_pattern(token: str) -> str:
     escaped = re.escape(token)
     return rf"(^|[^a-z]){escaped}([^a-z]|$)"
+
+
+def _year_from_norm(norm: Column) -> Column:
+    extracted = F.regexp_extract(norm, r"((?:19|20)\d{2})", 1)
+    return F.when(extracted != F.lit(""), extracted.cast("int")).otherwise(F.lit(None))
+
+
+def _month_from_norm(norm: Column) -> Column:
+    extracted = F.regexp_extract(norm, _MONTH_EXTRACT_PATTERN, 1)
+    kv_pairs: list[Column] = []
+    for tok, month_num in _ASCII_MONTH_TOKENS:
+        kv_pairs.append(F.lit(tok))
+        kv_pairs.append(F.lit(month_num))
+    month_map = F.create_map(*kv_pairs)
+    return F.when(extracted != F.lit(""), month_map[extracted]).otherwise(F.lit(None)).cast("int")
 
 
 def year_from_fr_text(expr: Union[Column, str]) -> Column:
@@ -66,9 +90,7 @@ def year_from_fr_text(expr: Union[Column, str]) -> Column:
 
     >>> df.withColumn("annee", year_from_fr_text("periode_label"))  # doctest: +SKIP
     """
-    norm = _normalize_fr_text_column(expr)
-    extracted = F.regexp_extract(norm, r"((?:19|20)\d{2})", 1)
-    return F.when(extracted != F.lit(""), extracted.cast("int")).otherwise(F.lit(None))
+    return _year_from_norm(_normalize_fr_text_column(expr))
 
 
 def month_from_fr_text(expr: Union[Column, str]) -> Column:
@@ -87,12 +109,7 @@ def month_from_fr_text(expr: Union[Column, str]) -> Column:
 
     >>> df.withColumn("mois", month_from_fr_text("periode_label"))  # doctest: +SKIP
     """
-    norm = _normalize_fr_text_column(expr)
-    out: Column = F.lit(None)
-    for token, month_num in MONTH_TOKENS_BY_LENGTH:
-        pattern = _month_token_pattern(token)
-        out = F.when(norm.rlike(pattern), F.lit(month_num)).otherwise(out)
-    return out.cast("int")
+    return _month_from_norm(_normalize_fr_text_column(expr))
 
 
 def with_year_month_from_fr_text(
@@ -141,11 +158,19 @@ def with_year_month_from_fr_text(
             f"with_year_month_from_fr_text: source column {source_col!r} does not resolve on the dataframe"
         )
     src = F.col(physical)
-    out = df
+    tmp_norm = "__ft_fr_text_norm__"
+    while tmp_norm in df.columns:
+        tmp_norm = f"_{tmp_norm}"
+    out = df.withColumn(tmp_norm, _normalize_fr_text_column(src))
+    norm_col = F.col(tmp_norm)
+    cols_to_add: dict[str, Column] = {}
     if year_col is not None:
-        out = out.withColumn(year_col, year_from_fr_text(src))
+        cols_to_add[year_col] = _year_from_norm(norm_col)
     if month_col is not None:
-        out = out.withColumn(month_col, month_from_fr_text(src))
+        cols_to_add[month_col] = _month_from_norm(norm_col)
+    if cols_to_add:
+        out = out.withColumns(cols_to_add)
+    out = out.drop(tmp_norm)
     if year_col is not None and month_col is not None and yyyymm_col is not None:
         out = out.withColumn(
             yyyymm_col,

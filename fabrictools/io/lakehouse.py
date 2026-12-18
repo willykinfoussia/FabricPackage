@@ -624,16 +624,6 @@ def _write_lakehouse_to_base(
     if format.lower() == "parquet":
         writer = writer.option("datetimeRebaseMode", "CORRECTED")
     elif format.lower() == "delta" and enable_column_mapping:
-        # If target already exists as a Delta table, upgrade protocol first so
-        # overwrite with business-friendly names (spaces, capitals, etc.) works.
-        try:
-            from delta.tables import DeltaTable  # type: ignore[import-untyped]  # noqa: PLC0415
-
-            if DeltaTable.isDeltaTable(spark, full_path):
-                _enable_delta_column_mapping_on_path(spark, full_path)
-        except Exception:
-            # Non-blocking: the write options below still apply for new tables.
-            pass
         writer = (
             writer.option("delta.columnMapping.mode", "name")
             .option("delta.minReaderVersion", "2")
@@ -645,7 +635,27 @@ def _write_lakehouse_to_base(
         if auto_detected_partitions:
             log("  Auto-detected partitions: " + ", ".join(auto_detected_partitions))
         log("  Partition columns: " + ", ".join(effective_partition_by))
-    writer.save(full_path)
+
+    if format.lower() == "delta" and enable_column_mapping:
+        try:
+            writer.save(full_path)
+        except Exception:
+            # Existing legacy Delta table without column mapping enabled yet:
+            # upgrade protocol once and retry the save.
+            upgraded = False
+            try:
+                from delta.tables import DeltaTable  # type: ignore[import-untyped]  # noqa: PLC0415
+
+                if DeltaTable.isDeltaTable(spark, full_path):
+                    _enable_delta_column_mapping_on_path(spark, full_path)
+                    upgraded = True
+            except Exception:
+                upgraded = False
+            if not upgraded:
+                raise
+            writer.save(full_path)
+    else:
+        writer.save(full_path)
     return resolved_relative_path, full_path
 
 

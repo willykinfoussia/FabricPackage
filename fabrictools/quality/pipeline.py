@@ -10,18 +10,56 @@ from pyspark.sql import DataFrame, SparkSession
 
 from fabrictools.core import get_lakehouse_abfs_path
 from fabrictools.core.logging import log
+from fabrictools.core.paths import build_lakehouse_write_path
 from fabrictools.core.spark import configure_parquet_datetime_rebase, get_spark
 from fabrictools.io import (
     list_lakehouse_tables_for_pipeline,
-    write_lakehouse,
 )
-from fabrictools.io.lakehouse import _read_lakehouse_from_base, _resolve_max_workers
+from fabrictools.io.lakehouse import (
+    _read_lakehouse_from_base,
+    _resolve_max_workers,
+    _write_lakehouse_to_base,
+)
 from fabrictools.pipelines.config import (
     TableJobConfig,
     build_table_jobs_from_config,
     build_table_jobs_from_discovery,
 )
 from fabrictools.quality.clean import add_silver_metadata, clean_data
+
+
+def _resolve_delta_full_path(base_path: str, relative_path: str) -> str:
+    """Resolve a Delta table directory path under ``base_path`` without forcing ``dbo``."""
+    clean = relative_path.strip().strip("/").replace("\\", "/")
+    if clean.lower().startswith("tables/"):
+        return f"{base_path.rstrip('/')}/{clean}"
+    return f"{base_path.rstrip('/')}/{build_lakehouse_write_path(clean)}"
+
+
+def _get_delta_latest_mtime_ms(spark: SparkSession, full_path: str) -> Optional[int]:
+    """Return latest ``_delta_log/*.json`` modification time (ms) via Hadoop FS, or ``None``."""
+    try:
+        jvm = getattr(spark, "_jvm", None)
+        jsc = getattr(spark, "_jsc", None)
+        if jvm is None or jsc is None:
+            return None
+        hadoop_conf = jsc.hadoopConfiguration()
+        delta_log_path = jvm.org.apache.hadoop.fs.Path(
+            f"{full_path.rstrip('/')}/_delta_log"
+        )
+        fs = delta_log_path.getFileSystem(hadoop_conf)
+        if not fs.exists(delta_log_path):
+            return None
+        latest_ms: Optional[int] = None
+        for status in fs.listStatus(delta_log_path):
+            name = status.getPath().getName()
+            if name.endswith(".json"):
+                mtime = int(status.getModificationTime())
+                if latest_ms is None or mtime > latest_ms:
+                    latest_ms = mtime
+        return latest_ms
+    except Exception:
+        return None
 
 
 def clean_and_write_data(
@@ -107,14 +145,17 @@ def clean_and_write_data(
     keys_eff = keys_eff_list if keys_eff_list else None
     if str(mode).strip().lower() in ("upsert", "merge") and not mc_eff and not keys_eff:
         keys_eff = ["id"]
-    write_lakehouse(
-        silver_df,
+    target_base_path = get_lakehouse_abfs_path(target_lakehouse_name)
+    _write_lakehouse_to_base(
+        df=silver_df,
         lakehouse_name=target_lakehouse_name,
         relative_path=target_relative_path,
+        base_path=target_base_path,
         mode=mode,
         partition_by=partition_by,
         merge_condition=mc_eff,
         upsert_key_columns=keys_eff,
+        normalize_column_names=False,
         auto_partition=auto_partition,
         auto_partition_threshold_bytes=auto_partition_threshold_bytes,
         spark=_spark,
@@ -186,6 +227,9 @@ def _process_clean_table_job(
     source_lakehouse_name: str,
     source_base_path: str,
     target_lakehouse_name: str,
+    target_base_path: str,
+    source_format: str,
+    skip_unchanged: bool,
     auto_partition: bool,
     auto_partition_threshold_bytes: int,
     auto_partition_when_partition_by_provided: bool,
@@ -206,6 +250,32 @@ def _process_clean_table_job(
     silver_df: Optional[DataFrame] = None
     is_persisted = False
 
+    if skip_unchanged and table_mode == "overwrite":
+        src_delta_path = _resolve_delta_full_path(source_base_path, src)
+        tgt_delta_path = _resolve_delta_full_path(target_base_path, tgt)
+        src_mtime = _get_delta_latest_mtime_ms(spark, src_delta_path)
+        if src_mtime is not None:
+            tgt_mtime = _get_delta_latest_mtime_ms(spark, tgt_delta_path)
+            if tgt_mtime is not None and tgt_mtime >= src_mtime:
+                duration_seconds = round(perf_counter() - started_at, 3)
+                if verbose:
+                    log(
+                        f"[{index}/{total_tables}] Skipped unchanged '{src}' -> '{tgt}' "
+                        f"in {duration_seconds:.3f}s."
+                    )
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "index": index,
+                    "entry": {
+                        "source_relative_path": src,
+                        "target_relative_path": tgt,
+                        "mode": table_mode,
+                        "status": "skipped",
+                        "duration_seconds": duration_seconds,
+                    },
+                }
+
     if verbose:
         log(
             f"[{index}/{total_tables}] Processing '{src}' -> '{tgt}' [mode={table_mode}]..."
@@ -216,6 +286,7 @@ def _process_clean_table_job(
             lakehouse_name=source_lakehouse_name,
             relative_path=src,
             base_path=source_base_path,
+            format=source_format,
             spark=spark,
         )
         if persist_source:
@@ -238,12 +309,14 @@ def _process_clean_table_job(
             effective_auto_partition = auto_partition and (
                 auto_partition_when_partition_by_provided or not table_partition_by
             )
-            write_lakehouse(
-                silver_df,
+            _write_lakehouse_to_base(
+                df=silver_df,
                 lakehouse_name=target_lakehouse_name,
                 relative_path=tgt,
+                base_path=target_base_path,
                 mode=table_mode,
                 partition_by=table_partition_by,
+                normalize_column_names=False,
                 auto_partition=effective_auto_partition,
                 auto_partition_threshold_bytes=auto_partition_threshold_bytes,
                 spark=spark,
@@ -252,16 +325,18 @@ def _process_clean_table_job(
             effective_auto_partition = auto_partition and (
                 auto_partition_when_partition_by_provided or not table_partition_by
             )
-            write_lakehouse(
-                silver_df,
+            _write_lakehouse_to_base(
+                df=silver_df,
                 lakehouse_name=target_lakehouse_name,
                 relative_path=tgt,
+                base_path=target_base_path,
                 mode="upsert",
                 partition_by=table_partition_by,
                 merge_condition=merge_condition.strip()
                 if isinstance(merge_condition, str) and merge_condition.strip()
                 else None,
                 upsert_key_columns=upsert_key_columns,
+                normalize_column_names=False,
                 auto_partition=effective_auto_partition,
                 auto_partition_threshold_bytes=auto_partition_threshold_bytes,
                 spark=spark,
@@ -277,11 +352,13 @@ def _process_clean_table_job(
             )
         return {
             "ok": True,
+            "skipped": False,
             "index": index,
             "entry": {
                 "source_relative_path": src,
                 "target_relative_path": tgt,
                 "mode": table_mode,
+                "status": "completed",
                 "duration_seconds": duration_seconds,
             },
         }
@@ -330,6 +407,8 @@ def clean_and_write_all_tables(
     auto_partition_when_partition_by_provided: bool = True,
     persist_intermediate: bool = False,
     persist_source: bool = False,
+    source_format: str = "auto",
+    skip_unchanged: bool = False,
     merge_condition: Optional[str] = None,
     upsert_key_columns: Optional[list[str]] = None,
 ) -> dict[str, Any]:
@@ -420,12 +499,14 @@ def clean_and_write_all_tables(
         return {
             "total_tables": 0,
             "successful_tables": 0,
+            "skipped_tables": 0,
             "failed_tables": 0,
             "tables": [],
             "failures": [],
         }
 
     processed_tables: list[dict[str, Any]] = []
+    skipped_tables = 0
     failures: list[dict[str, Any]] = []
     total_tables = len(table_jobs)
     effective_max_workers = _resolve_max_workers(max_workers, total_tables)
@@ -434,10 +515,12 @@ def clean_and_write_all_tables(
         log(
             f"Bulk clean/write started: {total_tables} table(s) "
             f"from '{source_lakehouse_name}' to '{target_lakehouse_name}' "
-            f"with up to {effective_max_workers} concurrent task(s)."
+            f"with up to {effective_max_workers} concurrent task(s)"
+            + (" [skip_unchanged=True]." if skip_unchanged else ".")
         )
 
     source_base_path = get_lakehouse_abfs_path(source_lakehouse_name)
+    target_base_path = get_lakehouse_abfs_path(target_lakehouse_name)
 
     def process(index: int, table_job: TableJobConfig) -> dict[str, Any]:
         auto_partition_with_explicit_partitions = (
@@ -450,6 +533,9 @@ def clean_and_write_all_tables(
             source_lakehouse_name=source_lakehouse_name,
             source_base_path=source_base_path,
             target_lakehouse_name=target_lakehouse_name,
+            target_base_path=target_base_path,
+            source_format=source_format,
+            skip_unchanged=skip_unchanged,
             auto_partition=auto_partition,
             auto_partition_threshold_bytes=auto_partition_threshold_bytes,
             auto_partition_when_partition_by_provided=(
@@ -495,12 +581,15 @@ def clean_and_write_all_tables(
             continue
         if result["ok"]:
             processed_tables.append(result["entry"])
+            if result.get("skipped"):
+                skipped_tables += 1
         else:
             failures.append(result["entry"])
 
     return {
         "total_tables": total_tables,
         "successful_tables": len(processed_tables),
+        "skipped_tables": skipped_tables,
         "failed_tables": len(failures),
         "tables": processed_tables,
         "failures": failures,

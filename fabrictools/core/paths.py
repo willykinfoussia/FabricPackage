@@ -6,9 +6,19 @@ when the string has no path separators, e.g. ``dbo.PdC Extraction`` → ``dbo/Pd
 
 from __future__ import annotations
 
-from typing import List
+import threading
+from typing import Dict, List
 
 from fabrictools.core.logging import log
+
+_LAKEHOUSE_ABFS_CACHE: Dict[str, str] = {}
+_LAKEHOUSE_ABFS_CACHE_LOCK = threading.Lock()
+
+
+def clear_lakehouse_path_cache() -> None:
+    """Clear the in-process Lakehouse ABFS path cache."""
+    with _LAKEHOUSE_ABFS_CACHE_LOCK:
+        _LAKEHOUSE_ABFS_CACHE.clear()
 
 # Do not treat ``schema.remainder`` as SQL notation when the path looks like a file.
 _DOT_PATH_FILE_SUFFIXES: tuple[str, ...] = (
@@ -137,23 +147,38 @@ def build_lakehouse_write_path(relative_path: str) -> str:
     return "/".join(["Tables", "dbo", *parts])
 
 
-def get_lakehouse_abfs_path(lakehouse_name: str) -> str:
+def get_lakehouse_abfs_path(lakehouse_name: str, *, use_cache: bool = True) -> str:
     """Resolve the full ABFS base path for a Lakehouse display name.
 
+    Results are cached in-process (thread-safe) by default so repeated Lakehouse
+    operations do not trigger redundant ``notebookutils.lakehouse.get`` RPCs.
+
     :param lakehouse_name: Lakehouse name as shown in Fabric.
+    :param use_cache: When ``True`` (default), return a previously resolved path
+        for ``lakehouse_name`` if cached.
     :type lakehouse_name: str
+    :type use_cache: bool
 
     :returns: ``abfsPath`` from lakehouse properties.
     :rtype: str
 
     :raises ValueError: If ``notebookutils`` is missing or resolution fails.
     """
+    if use_cache:
+        with _LAKEHOUSE_ABFS_CACHE_LOCK:
+            cached = _LAKEHOUSE_ABFS_CACHE.get(lakehouse_name)
+        if cached is not None:
+            return cached
+
     try:
         import notebookutils  # type: ignore[import-untyped]  # noqa: PLC0415
 
         lh = notebookutils.lakehouse.get(lakehouse_name)
         properties = lh.get("properties", {}) if isinstance(lh, dict) else lh.properties
         path = _read_property(properties, "abfsPath")
+        if use_cache:
+            with _LAKEHOUSE_ABFS_CACHE_LOCK:
+                _LAKEHOUSE_ABFS_CACHE[lakehouse_name] = path
         return path
     except ImportError as exc:
         raise ValueError(

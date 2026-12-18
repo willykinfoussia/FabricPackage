@@ -260,17 +260,20 @@ def merge_dataframes(
     if join_column_names is not None and len(join_column_names) != len(join_columns):
         raise ValueError("join_column_names must have the same length as join_columns")
 
-    if join_prefix is not None:
-        raw_prefix = join_prefix
+    if join_column_names is not None:
+        prefix = ""
     else:
-        raw_prefix = _try_infer_join_prefix_from_call_site()
+        if join_prefix is not None:
+            raw_prefix = join_prefix
+        else:
+            raw_prefix = _try_infer_join_prefix_from_call_site()
+            if not raw_prefix:
+                raw_prefix = _try_join_prefix_from_dataframe_alias(join_df)
+
         if not raw_prefix:
-            raw_prefix = _try_join_prefix_from_dataframe_alias(join_df)
-    
-    if not raw_prefix:
-        raw_prefix = "join"
-        
-    prefix = to_snake_case(raw_prefix)
+            raw_prefix = "join"
+
+        prefix = to_snake_case(raw_prefix)
 
     valid_pairs: list[tuple[str, str]] = []
     for mk, jk in keys:
